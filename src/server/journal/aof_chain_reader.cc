@@ -41,39 +41,7 @@ error_code LastErrno() {
   return {errno, system_category()};
 }
 
-class AofReadErrorCategory : public error_category {
- public:
-  const char* name() const noexcept final {
-    return "aof_read";
-  }
-
-  string message(int ev) const final {
-    switch (static_cast<AofReadError>(ev)) {
-      case AofReadError::kTornTail:
-        return "AOF log ends with a damaged tail";
-      case AofReadError::kNoSegments:
-        return "no AOF segments";
-      case AofReadError::kBadSegmentName:
-        return "unexpected AOF segment name";
-      case AofReadError::kSegmentNonContiguous:
-        return "gap in AOF segment seqs";
-      case AofReadError::kShortSegment:
-        return "AOF segment shorter than its header";
-      case AofReadError::kBadSegmentHeader:
-        return "invalid AOF segment header";
-      case AofReadError::kShardCountChanged:
-        return "AOF written with a different shard count";
-    }
-    return "unknown AOF read error";
-  }
-};
-
 }  // namespace
-
-error_code make_error_code(AofReadError e) {
-  static const AofReadErrorCategory category;
-  return {static_cast<int>(e), category};
-}
 
 AofChainReader::AofChainReader(string dir, uint32_t shard_id, uint32_t shard_count)
     : dir_(std::move(dir)), shard_id_(shard_id), shard_count_(shard_count) {
@@ -85,7 +53,7 @@ string AofChainReader::SegmentPath(uint64_t seq) const {
   return absl::StrCat(dir_, "/", AofSegmentWriter::SegmentName(shard_id_, seq));
 }
 
-error_code AofChainReader::Open() {
+error_code AofChainReader::Open(uint64_t cut_seq) {
   DCHECK(segment_chain_.empty());
 
   // TODO: StatFiles treats dir_ as part of a glob pattern, so a --dir with *, ? or [ breaks it.
@@ -95,22 +63,22 @@ error_code AofChainReader::Open() {
     return files.error();
 
   // Collect the shard's segments; the seq is in the file name.
-  string prefix = absl::StrCat("appendonly-", shard_id_, "-");
   for (const auto& file : *files) {
     string_view name = string_view(file.name).substr(file.name.rfind('/') + 1);
-    string_view seq_str = name;
+    uint32_t sid = 0;
     uint64_t seq = 0;
-
-    // The name must be exactly what the writer gives the segment, so "-007" or "-+7" fail.
-    if (!absl::ConsumePrefix(&seq_str, prefix) || !absl::ConsumeSuffix(&seq_str, ".aof") ||
-        !absl::SimpleAtoi(seq_str, &seq) || AofSegmentWriter::SegmentName(shard_id_, seq) != name) {
+    if (!AofSegmentWriter::ParseSegmentName(name, &sid, &seq) || sid != shard_id_) {
       LOG(ERROR) << "Unexpected AOF segment name: " << file.name;
-      return AofReadError::kBadSegmentName;
+      return AofError::kBadSegmentName;
     }
+
+    // Before the cut: in the base, and garbage.
+    if (seq < cut_seq)
+      continue;
     segment_chain_.push_back({seq, file.size, 0, nullptr});
   }
   if (segment_chain_.empty())
-    return AofReadError::kNoSegments;
+    return AofError::kNoSegments;
 
   // The log runs through the segments in seq order.
   sort(segment_chain_.begin(), segment_chain_.end(),
@@ -119,14 +87,15 @@ error_code AofChainReader::Open() {
   for (size_t i = 0; i < segment_chain_.size(); ++i) {
     Segment& seg = segment_chain_[i];
 
-    if (seg.seq != segment_chain_.front().seq + i) {
+    // The chain starts at the cut segment, which a checkpoint creates before committing the cut.
+    if (seg.seq != cut_seq + i) {
       LOG(ERROR) << "Gap in AOF segment seqs before " << SegmentPath(seg.seq);
-      return AofReadError::kSegmentNonContiguous;
+      return AofError::kSegmentNonContiguous;
     }
 
     if (seg.size < kAofSegmentHeaderSize) {
       LOG(ERROR) << "AOF segment shorter than its header: " << SegmentPath(seg.seq);
-      return AofReadError::kShortSegment;
+      return AofError::kShortSegment;
     }
 
     auto file = OpenLinux(SegmentPath(seg.seq), O_RDONLY, 0);
@@ -144,14 +113,14 @@ error_code AofChainReader::Open() {
     auto hdr = DecodeAofSegmentHeader(hdr_bytes);
     if (!hdr || hdr->shard_id != shard_id_ || hdr->seq != seg.seq) {
       LOG(ERROR) << "Invalid AOF segment header: " << SegmentPath(seg.seq);
-      return AofReadError::kBadSegmentHeader;
+      return AofError::kBadSegmentHeader;
     }
 
     // TODO: replay into a different shard count.
     if (hdr->shard_count != shard_count_) {
       LOG(ERROR) << "AOF segment written with " << hdr->shard_count << " shards, now "
                  << shard_count_ << ": " << SegmentPath(seg.seq);
-      return AofReadError::kShardCountChanged;
+      return AofError::kShardCountChanged;
     }
 
     // Seeds the CRCs of the segment's blocks.
@@ -223,7 +192,7 @@ error_code AofChainReader::ReadBlock() {
 io::Result<size_t> AofChainReader::ReadSome(const iovec* v, uint32_t len) {
   while (pending_.empty()) {
     if (end_ == End::kTailTorn)
-      return nonstd::make_unexpected(make_error_code(AofReadError::kTornTail));
+      return nonstd::make_unexpected(make_error_code(AofError::kTornTail));
     if (end_ == End::kTailReached)
       return 0;
     if (SegmentFullyRead()) {

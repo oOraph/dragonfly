@@ -1067,6 +1067,7 @@ void Service::Init(util::AcceptServer* acceptor, std::vector<facade::Listener*> 
 
   config_registry.RegisterMutable("replica_partial_sync");
   config_registry.RegisterMutable("background_snapshotting");
+  config_registry.RegisterMutable("snapshot_output_buffer_limit");
   config_registry.RegisterMutable("replication_timeout");
   config_registry.RegisterMutable("migration_finalization_timeout_ms");
   config_registry.RegisterMutable("slot_migration_throttle_us");
@@ -1127,7 +1128,7 @@ void Service::Init(util::AcceptServer* acceptor, std::vector<facade::Listener*> 
   // We assume that listeners.front() is the main_listener
   // see dfly_main RunEngine
   if (!tcp_disabled && main_listener) {
-    acl_family_.Init(main_listener, &user_registry_);
+    acl_family_.Init(main_listener);
   }
 
   // Initialize shard_set with a callback running once in a while in the shard threads.
@@ -2867,11 +2868,10 @@ void Service::Command(CmdArgParser parser, CommandContext* cmd_cntx) {
     rb->SendLong(cid.interleaved_step() ? cid.interleaved_step() : 1);
 
     {
-      const auto& table = acl_family_.GetRevTable();
       vector<string> cats;
-      for (uint32_t i = 0; i < 32; i++) {
+      for (uint32_t i = 0; i < acl::kCategoryNames.size(); i++) {
         if (cid.acl_categories() & (1 << i)) {
-          cats.emplace_back("@" + table[i]);
+          cats.emplace_back(absl::StrCat("@", acl::kCategoryNames[i]));
         }
       }
       rb->SendSimpleStrArr(cats);
@@ -2972,6 +2972,12 @@ GlobalState Service::SwitchState(GlobalState from, GlobalState to) {
       DCHECK(db.IsLoadRefCountZero());
     }
   });
+  if (to == GlobalState::LOADING) {
+    // Cancel before client traversal can yield and let an overlapping save publish its files.
+    server_family_.CancelSave();
+    // Unblocking waits for in-flight connection migrations, so it can't run in Await() above.
+    server_family_.UnblockAllClients();
+  }
   return prev;
 }
 
@@ -3208,7 +3214,7 @@ void Service::RegisterCommands() {
 }
 
 const acl::AclFamily* Service::TestInit() {
-  acl_family_.Init(nullptr, &user_registry_);
+  acl_family_.Init(nullptr);
   return &acl_family_;
 }
 
