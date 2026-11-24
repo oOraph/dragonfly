@@ -151,6 +151,8 @@ class SliceSnapshot : public SerializerBase, public journal::JournalConsumerInte
   uint64_t traversal_seq_ = 0;                   // last chunk queued by the traversal fiber
   // Bytes of pending_ a mutation fiber may leave queued without waiting.
   size_t pending_limit_ = 0;
+  // Whether a mutation fiber yields once its CPU slice is used (snapshot_mutation_yield).
+  bool mutation_yield_ = true;
   bool stop_flush_ = false;
   util::fb2::Fiber flush_fb_;
   util::fb2::CondVarAny flush_cv_;  // wakes flush_fb_

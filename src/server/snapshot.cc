@@ -41,6 +41,12 @@ ABSL_FLAG(strings::MemoryBytesFlag, snapshot_output_buffer_limit, 0,
           "Bounds the write path latency during a full sync or save at the cost of memory, which "
           "counts toward RSS and snapshot_serialization_bytes but not used_memory. 0 makes every "
           "producer wait for its data to be written. Accepts human-readable sizes (e.g. 512mb).");
+ABSL_FLAG(
+    bool, snapshot_mutation_yield, true,
+    "Whether a mutation fiber that queued a snapshot chunk without waiting yields once it "
+    "has used ~15us of CPU. The yield lets the flush fiber and the other fibers of the thread "
+    "run between chunks, but the fiber still holds its shard's transaction while it waits to "
+    "run again. Read when a snapshot starts.");
 
 namespace dfly {
 
@@ -124,6 +130,7 @@ void SliceSnapshot::Start(bool stream_journal, SnapshotFlush allow_flush) {
   VLOG(1) << "DbSaver::Start - saving entries with version less than " << snapshot_version_;
 
   pending_limit_ = absl::GetFlag(FLAGS_snapshot_output_buffer_limit);
+  mutation_yield_ = absl::GetFlag(FLAGS_snapshot_mutation_yield);
   stop_flush_ = false;
 
   // The flush fiber only hands bytes to the sink and mostly waits on it, so it keeps NORMAL
@@ -363,7 +370,7 @@ void SliceSnapshot::HandleFlushData(std::string data, bool safe_point) {
       uint64_t sleep_usec = (running_cycles * 1000'000 / base::CycleClock::Frequency()) / 2;
       ThisFiber::SleepFor(chrono::microseconds(std::min<uint64_t>(sleep_usec, 2000ul)));
     }
-  } else if (ThisFiber::GetRunningTimeCycles() > CyclesPerJiffy()) {
+  } else if (mutation_yield_ && ThisFiber::GetRunningTimeCycles() > CyclesPerJiffy()) {
     // With room in the queue the wait above returns at once, so a producer serializing a large
     // value would hand over every chunk in one CPU slice and keep the flush fiber, the other
     // connections and the timers of this thread waiting. Yield once the slice is used up, as the
