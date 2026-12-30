@@ -7,6 +7,7 @@
 #include <absl/strings/match.h>
 
 #include <memory>
+#include <utility>
 
 #include "absl/cleanup/cleanup.h"
 #include "base/flags.h"
@@ -619,7 +620,12 @@ bool Transaction::RunInShard(EngineShard* shard, bool allow_q_removal) {
   CHECK(cb_ptr_) << DebugId();
 
   unsigned idx = SidToId(shard->shard_id());
-  auto& sd = shard_data_[idx];
+  PerShardData& sd = shard_data_[idx];
+
+  // A queue scan or continuation can claim this hop before replay. Unlink it before the
+  // coordinator can reuse the transaction, and use its reference to guard the barrier decrement.
+  auto guard = sd.deferred_poll.IsLinked() ? shard->TakeDeferredPoll(this)
+                                           : boost::intrusive_ptr<Transaction>(this);
 
   sd.stats.total_runs++;
 
@@ -703,7 +709,7 @@ bool Transaction::RunInShard(EngineShard* shard, bool allow_q_removal) {
     }
   }
 
-  FinishHop();  // From this point on we can not access 'this'.
+  run_barrier_.Dec();  // As in FinishHop, the coordinator can now reuse the transaction.
   return is_concluding;
 }
 
@@ -801,7 +807,7 @@ void Transaction::ScheduleInternal() {
       run_barrier_.Dec();
 
       // If the optimistic run above held running_tx_ and deferred any poll on this shard,
-      // drain it now. Uses the same needs_repoll_ mechanism as PollExecution's re-drive loop.
+      // drain it now, like PollExecution does after its own run.
       EngineShard::tlocal()->PollExecutionIfDeferred();
       break;
     }
@@ -932,13 +938,19 @@ void Transaction::SingleHopAsync(RunnableType cb) {
     use_count_.fetch_add(1, memory_order_relaxed);
 
     auto shard_cb = [this] {
-      bool success = ScheduleInShard(EngineShard::tlocal(), true);
+      EngineShard* shard = EngineShard::tlocal();
+      bool success = ScheduleInShard(shard, true);
       CHECK(success);  // single shard scheduling can't fail
 
       auto& sd = shard_data_[SidToId(unique_shard_id_)];
       if (sd.local_mask & OPTIMISTIC_EXECUTION) {  // executed during schedule
         run_barrier_.Dec();
         intrusive_ptr_release(this);
+
+        // The optimistic run above held running_tx_ and might have deferred polls on this shard
+        // if it preempted (e.g. snapshot OnChange waiting for tiered reads). Drain them now,
+        // like the inlined branch of ScheduleInternal does.
+        shard->PollExecutionIfDeferred();
       } else {
         sd.is_armed.store(true, memory_order_relaxed);
         // do we really need to submit a shard callback?
@@ -1062,71 +1074,6 @@ void Transaction::Conclude() {
   Execute(std::move(cb), true);
 }
 
-bool Transaction::CancelScheduledTx() {
-  // For safety reasons we don't cancel those - requires more investigation
-  if (IsGlobal())
-    return false;
-
-  DCHECK(coordinator_state_ & COORD_SCHED);
-  bool is_safe = cid_->IsReadOnly();
-
-  // First, try to clear all is_armed flags
-  std::bitset<1024> disarmed_shards;
-  IterateActiveShards([&](auto& sd, ShardId i) {
-    if (sd.is_armed.exchange(false, memory_order_acquire))
-      disarmed_shards.set(i);
-  });
-
-  // Issue PollExecutions to shards that were disarmed
-  auto poll_disarmed = [this, &disarmed_shards](bool rearm) {
-    IterateActiveShards([&](auto& sd, ShardId i) {
-      if (disarmed_shards.test(i)) {
-        use_count_.fetch_add(1, memory_order_relaxed);
-        shard_set->Add(i, [this, rearm] {
-          EngineShard::tlocal()->PollExecution(rearm ? "cancel_rearm" : "cancel_cancel",
-                                               rearm ? this : nullptr);
-          intrusive_ptr_release(this);
-        });
-      }
-    });
-  };
-
-  // For mutable transctions we can cancel only if all shards can be stopped.
-  // Reads do not cause any inconsistencies if stopped mid-read, so any condition is ok
-  unsigned disarmed_cnt = disarmed_shards.count();
-  if (disarmed_cnt == unique_shard_cnt_ || is_safe) {
-    // Cancel the transaction
-    auto is_active = [this](uint32_t i) { return IsActive(i); };
-    shard_set->RunBriefInParallel([this](EngineShard* shard) { CancelShardCb(shard); }, is_active);
-    coordinator_state_ = (coordinator_state_ & ~COORD_SCHED) | COORD_CANCELLED;
-
-    // Signal the run_barrier_ for all shards we disarmed so the coordinator unblocks.
-    for (unsigned i = 0; i < disarmed_cnt; i++)
-      run_barrier_.Dec();
-
-    // Issue polls after cancels (like in schedule)
-    poll_disarmed("cancel_cancel");
-
-    // If readonly and some shards already ran, wait for them to finish naturally.
-    if (disarmed_cnt < unique_shard_cnt_)
-      run_barrier_.Wait();
-
-    return true;
-  } else {
-    // Rearm to ensure atomicity of execution on all shards
-    std::atomic_thread_fence(memory_order_release);
-    IterateActiveShards([&](auto& sd, ShardId i) {
-      if (disarmed_shards.test(i)) {
-        sd.is_armed.store(true, memory_order_relaxed);
-      }
-    });
-
-    // Submit poll tasks for re-armed shards so they get picked up.
-    poll_disarmed("cancel_rearm");
-    return false;
-  }
-}
-
 void Transaction::Refurbish() {
   txid_ = 0;
   coordinator_state_ = 0;
@@ -1238,6 +1185,34 @@ pair<uint16_t, bool> Transaction::DisarmInShardWhen(ShardId sid, uint16_t releva
     return {sd.local_mask, relevant};
   }
   return {0, false};
+}
+
+bool Transaction::LinkDeferredPoll(ShardId sid, Transaction* tail) {
+  DeferredPoll& poll = GetDeferredPoll(sid);
+  if (poll.IsLinked())
+    return false;
+
+  if (tail) {
+    DeferredPoll& tail_poll = tail->GetDeferredPoll(sid);
+    DCHECK(tail_poll.IsLinked());
+    poll = {tail, tail_poll.next};
+    poll.next->GetDeferredPoll(sid).prev = this;
+    tail_poll.next = this;
+  } else {
+    poll = {this, this};
+  }
+  return true;
+}
+
+Transaction* Transaction::UnlinkDeferredPoll(ShardId sid) {
+  DeferredPoll poll = std::exchange(GetDeferredPoll(sid), {});
+  DCHECK(poll.IsLinked() && poll.prev);
+  if (poll.next == this)
+    return nullptr;
+
+  poll.prev->GetDeferredPoll(sid).next = poll.next;
+  poll.next->GetDeferredPoll(sid).prev = poll.prev;
+  return poll.prev;
 }
 
 bool Transaction::IsActive(ShardId sid) const {
@@ -1547,14 +1522,9 @@ OpStatus Transaction::RunSquashedMultiCb(RunnableType cb) {
   auto* shard = EngineShard::tlocal();
   auto& db_slice = GetDbSlice(shard->shard_id());
 
-  // In NON_ATOMIC mode SquashedHopCb is invoked directly, without a wrapping RunCallback,
-  // so this stub owns the running_tx_ slot. In atomic modes (LOCK_AHEAD / GLOBAL) the
-  // parent transaction's RunCallback has already set running_tx_ to itself.
-  bool owns_running_tx = multi_->mode == NON_ATOMIC;
-  if (owns_running_tx) {
-    DCHECK(shard->running_tx() == nullptr);
-    shard->set_running_tx(this);
-  }
+  // The caller holds running_tx_ while stubs run: the parent transaction's RunCallback, or
+  // DEBUG POPULATE, which runs its stub without a parent hop.
+  DCHECK(shard->running_tx() != nullptr);
 
   // An escaping exception would skip the cleanup below and leave the EXEC reply incomplete.
   RunnableResult result;
@@ -1571,9 +1541,6 @@ OpStatus Transaction::RunSquashedMultiCb(RunnableType cb) {
 
   LogAutoJournalOnShard(shard, result);
   MaybeInvokeTrackingCb();
-
-  if (owns_running_tx)
-    shard->set_running_tx(nullptr);
 
   DCHECK_EQ(result.flags, 0);  // if it's sophisticated, we shouldn't squash it
   return result;

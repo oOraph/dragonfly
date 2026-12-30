@@ -81,6 +81,16 @@ class TransactionTest : public Test {
     OnShard(kNumThreads - 1, [d] { ThisFiber::SleepFor(d); });
   }
 
+  // Whether the poll of `tx`, coordinated from proactor `coord`, ran on shard `sid` and was
+  // dropped, i.e. `tx` is still armed after the shard queue fiber processed the poll.
+  bool PollDropped(Transaction* tx, unsigned sid, unsigned coord) {
+    if (!AwaitOnShard(sid, [tx, sid] { return tx->DEBUG_IsArmedInShard(sid); }))
+      return false;
+    OnShard(coord, [] {});         // the coordinator has queued the poll
+    shard_set->Await(sid, [] {});  // and the shard queue has run it
+    return OnShard(sid, [tx, sid] { return tx->DEBUG_IsArmedInShard(sid); });
+  }
+
   // Handle for a transaction parked mid-callback while holding running_tx_.
   struct InlineHold {
     fb2::Done parked, release;
@@ -422,6 +432,307 @@ TEST_F(TransactionTest, LazyLockDisjointKeyMarkedOutOfOrder) {
 
   ASSERT_TRUE(v_done.WaitFor(5s)) << "V was never run after Z concluded";
   fb_v.Join();
+}
+
+TEST_F(TransactionTest, DeferredOutOfOrderPollBypassesContinuation) {
+  static CommandId cid{"tx_test_ooo", 0, -1, 1, -1, acl::NONE};
+  auto continuation = MakeTx(&cid, {"x", "z"});
+  auto holder = MakeTx(&cid, {"a"});
+  vector<string> keys;
+  for (unsigned i = 0; keys.size() < 2; ++i) {
+    string key = "disjoint" + to_string(i);
+    if (Shard(key, shard_set->size()) == 0)
+      keys.push_back(key);
+  }
+  auto first = MakeTx(&cid, {keys[0]});
+  auto second = MakeTx(&cid, {keys[1]});
+
+  OnShard(1, [&] { continuation->Execute(Noop, false); });
+  auto parked = ParkHoldingRunningTx(0, holder.get());
+  ASSERT_TRUE(parked->WaitParked());
+
+  // A generic repoll cannot get past the continuation, even though the keys are unlocked.
+  vector<Transaction*> order;
+  auto record = [&](Transaction* tx, EngineShard*) {
+    order.push_back(tx);
+    return OpStatus::OK;
+  };
+  auto a = pp_->at(1)->LaunchFiber([&] { first->Execute(record, true); });
+  EXPECT_TRUE(PollDropped(first.get(), 0, 1));
+
+  // Replay runs the continuation first, unlinking its poll from between the two disjoint hops.
+  auto middle = pp_->at(1)->LaunchFiber([&] { continuation->Execute(Noop, false); });
+  EXPECT_TRUE(PollDropped(continuation.get(), 0, 1));
+  auto b = pp_->at(1)->LaunchFiber([&] { second->Execute(record, true); });
+  EXPECT_TRUE(PollDropped(second.get(), 0, 1));
+
+  OnShard(0, [&] { EngineShard::tlocal()->PollExecution("duplicate", first.get()); });
+  parked->ReleaseAndJoin();
+  middle.Join();
+  OnShard(0, [&] {
+    EXPECT_EQ(EngineShard::tlocal()->GetContTx(), continuation.get());
+    EXPECT_THAT(order, ElementsAre(first.get(), second.get()));
+    for (const auto& key : keys)
+      EXPECT_TRUE(first->GetDbSlice(0).CheckLock(IntentLock::EXCLUSIVE, 0, key));
+  });
+
+  OnShard(1, [&] { continuation->Execute(Noop, true); });
+  a.Join();
+  b.Join();
+}
+
+TEST_F(TransactionTest, QueueScanRetiresDeferredPollsBeforeReuse) {
+  static CommandId read{"tx_test_read", CO::READONLY, -1, 1, -1, acl::NONE};
+  static CommandId exec{"EXEC", 0, -1, 1, -1, acl::NONE};
+  auto holder = MakeTx(&read, {"a"});
+  auto trigger = MakeTx(&read, {"x"});
+  auto continuation = MakeTx(&read, {"x"});
+  auto older = MakeTx(&read, {"x"});
+  boost::intrusive_ptr<Transaction> reused(new Transaction(&exec));
+  reused->StartMultiNonAtomic(Transaction::SHARD_LOCAL);
+  string_view args[] = {"x"};
+
+  auto parked = ParkHoldingRunningTx(0, holder.get());
+  ASSERT_TRUE(parked->WaitParked());
+
+  // All reads can run out of order. Replaying the first poll will also run the following
+  // reads via the regular queue, before the replay loop reaches their deferred polls.
+  auto submit = [&](Transaction* tx, Transaction::RunnableType cb) {
+    OnShard(0, [&] {
+      if (tx == reused.get()) {
+        tx->MultiSwitchCmd(&read);
+        ASSERT_EQ(tx->InitByArgs(&namespaces->GetDefaultNamespace(), 0, CmdArgList{args}),
+                  OpStatus::OK);
+      }
+      tx->SingleHopAsync(cb);
+    });
+    EXPECT_TRUE(PollDropped(tx, 0, 0));
+  };
+
+  // Observe the lifetimes of both the poll that starts replay and the reads it picks up.
+  auto live = make_shared<int>();
+  auto queued = MakeTx(&read, {"x"});
+  for (auto* tx : {trigger.get(), queued.get()})
+    tx->SetTrackingCallback([live](Transaction*) {});
+  submit(trigger.get(), Noop);
+  submit(queued.get(), Noop);
+  submit(reused.get(), Noop);
+
+  fb2::Done entered, resume;
+  auto cont = pp_->at(1)->LaunchFiber([&] {
+    continuation->Execute(
+        [&](Transaction*, EngineShard*) {
+          entered.Notify();
+          resume.Wait();
+          return OpStatus::OK;
+        },
+        false);
+  });
+  EXPECT_TRUE(PollDropped(continuation.get(), 0, 1));
+  parked->release.Notify();
+  ASSERT_TRUE(entered.WaitFor(5s));
+  trigger.reset();
+  queued.reset();
+  EXPECT_EQ(live.use_count(), 1);
+
+  // The squasher can already reuse its transaction while the scan is parked. The new
+  // command must queue behind the older poll instead of inheriting the first command's place.
+  vector<Transaction*> order;
+  auto record = [&](Transaction* tx, EngineShard*) {
+    order.push_back(tx);
+    return OpStatus::OK;
+  };
+  submit(older.get(), record);
+  submit(reused.get(), record);
+  resume.Notify();
+  parked->fiber.Join();
+  cont.Join();
+  EXPECT_THAT(order, ElementsAre(older.get(), reused.get()));
+  OnShard(1, [&] { continuation->Execute(Noop, true); });
+}
+
+// Same as LazyLockDisjointKeyMarkedOutOfOrder, but Z is driven by SingleHopAsync (async squashed
+// commands, used when tiering is on) instead of Execute. Z runs optimistically inline and parks
+// while holding running_tx_ (like a snapshot OnChange waiting for tiered reads), so V's poll on
+// shard 0 is deferred via needs_repoll_. Once Z concludes, SingleHopAsync must re-drive that poll,
+// otherwise V is stranded in the tx queue until an unrelated transaction polls shard 0.
+TEST_F(TransactionTest, SingleHopAsyncDrainsDeferredPoll) {
+  ASSERT_EQ(0u, Shard("a", shard_set->size()));
+  ASSERT_EQ(0u, Shard("x", shard_set->size()));
+
+  static CommandId cid_z{"tx_test_async_z", 0, -1, 1, -1, acl::NONE};
+  static CommandId cid_v{"tx_test_async_v", 0, -1, 1, -1, acl::NONE};
+
+  auto tx_z = MakeTx(&cid_z, {"a"});
+  auto tx_v = MakeTx(&cid_v, {"x"});  // disjoint key, same shard
+
+  // Phase 1: Z's async hop runs inline on shard 0's thread and parks holding running_tx_.
+  InlineHold z;
+  z.fiber = pp_->at(0)->LaunchFiber([&] {
+    tx_z->SingleHopAsync([&](Transaction*, EngineShard*) {
+      z.parked.Notify();
+      z.release.Wait();  // running_tx_ == Z while parked here
+      return OpStatus::OK;
+    });
+  });
+  ASSERT_TRUE(z.WaitParked()) << "Z's async hop never parked";
+
+  // Phase 2: V schedules on shard 0 from another thread. It is queued behind Z and its poll is
+  // deferred because Z holds running_tx_.
+  fb2::Done v_done;
+  auto fb_v = pp_->at(1)->LaunchFiber([&] {
+    tx_v->Execute(Noop, true);
+    v_done.Notify();
+  });
+
+  ASSERT_TRUE(AwaitOnShard(0, [&] { return tx_v->DEBUG_GetTxqPosInShard(0) != TxQueue::kEnd; }))
+      << "V was never scheduled (queued) on shard 0";
+  Quiesce(50ms);  // let V's poll land on shard 0 and be deferred
+
+  // Phase 3: release Z. Its optimistic async hop concludes and must drain the deferred poll.
+  z.ReleaseAndJoin();
+  EXPECT_TRUE(tx_z->DEBUG_GetLocalMask(0) & Transaction::OPTIMISTIC_EXECUTION)
+      << "Z was expected to run optimistically during scheduling";
+
+  bool v_ran = v_done.WaitFor(5s);
+  if (!v_ran)  // unstick V so the test fails instead of hanging
+    OnShard(0, [] { EngineShard::tlocal()->PollExecution("test_unstick", nullptr); });
+  fb_v.Join();
+  ASSERT_TRUE(v_ran) << "V was stranded: the poll deferred by Z's async hop was never replayed";
+}
+
+// T is blocked on shards 0 and 2 and woken on shard 2. Its action hop poll on shard 0 is dropped
+// while X, run by a drain on a connection fiber, holds running_tx_. A repoll without trans does
+// not reach T, so the drain must replay the poll with T.
+TEST_F(TransactionTest, BlockedTxPollDroppedDuringReplay) {
+  ASSERT_EQ(0u, Shard("a", shard_set->size()));
+  ASSERT_EQ(0u, Shard("x", shard_set->size()));
+  ASSERT_EQ(2u, Shard("z", shard_set->size()));
+
+  static CommandId cid_t{"tx_test_rp_t", 0, -1, 1, -1, acl::NONE};
+  static CommandId cid_h{"tx_test_rp_h", 0, -1, 1, -1, acl::NONE};
+  static CommandId cid_x{"tx_test_rp_x", 0, -1, 1, -1, acl::NONE};
+
+  auto tx_t = MakeTx(&cid_t, {"x", "z"});
+  auto tx_h = MakeTx(&cid_h, {"a"});
+  auto tx_x = MakeTx(&cid_x, {"a"});
+
+  // T: first hop, then it watches once t_watch fires, then its action hop.
+  fb2::Done t_first_hop, t_watch, t_done;
+  auto fb_t = pp_->at(1)->LaunchFiber([&] {
+    tx_t->Execute(Noop, false);
+    t_first_hop.Notify();
+    t_watch.Wait();
+    auto ready = [](EngineShard*, const DbContext&, std::string_view) {
+      return KeyReadyResult::kReady;
+    };
+    bool blocked = false, paused = false;
+    auto tp = Transaction::time_point::max();
+    ASSERT_EQ(OpStatus::OK,
+              tx_t->WaitOnWatch(tp, Transaction::kShardArgs, ready, &blocked, &paused));
+    tx_t->Execute(Noop, true);
+    t_done.Notify();
+  });
+  ASSERT_TRUE(t_first_hop.WaitFor(5s));
+
+  // H parks inline holding running_tx_: the polls of T's watch hop and X's first hop drop.
+  auto h = ParkHoldingRunningTx(0, tx_h.get());
+  ASSERT_TRUE(h->WaitParked());
+  t_watch.Notify();
+  ASSERT_TRUE(PollDropped(tx_t.get(), 0, 1));
+
+  fb2::Done x_parked, x_release, x_last;
+  auto fb_x = pp_->at(1)->LaunchFiber([&] {
+    tx_x->Execute(
+        [&](Transaction*, EngineShard*) {
+          x_parked.Notify();
+          x_release.Wait();
+          return OpStatus::OK;
+        },
+        false);
+    x_last.Wait();
+    tx_x->Execute(Noop, true);
+  });
+  ASSERT_TRUE(PollDropped(tx_x.get(), 0, 1));
+
+  // H's drain runs T's watch hop and parks X. T's action hop poll drops and X stays the
+  // continuation.
+  h->release.Notify();
+  ASSERT_TRUE(x_parked.WaitFor(5s));
+  OnShard(2, [] {
+    auto* bc = namespaces->GetDefaultNamespace().GetBlockingController(2);
+    bc->Awaken(0, "z");
+    bc->NotifyPending();
+  });
+  ASSERT_TRUE(PollDropped(tx_t.get(), 0, 1));
+  x_release.Notify();
+  h->fiber.Join();
+
+  bool t_ran = t_done.WaitFor(5s);
+  if (!t_ran)  // unstick T so the test fails instead of hanging
+    shard_set->Await(0, [&] { EngineShard::tlocal()->PollExecution("test_unstick", tx_t.get()); });
+  fb_t.Join();
+  EXPECT_TRUE(t_ran) << "T was stranded on shard 0";
+  x_last.Notify();
+  fb_x.Join();
+}
+
+// T is blocked on shard 0 and woken there, but its action hop poll is dropped because a fiber
+// other than the shard queue fiber holds running_tx_, e.g. a drain replaying another blocked
+// transaction. The holder's drain must replay the poll with T. Until T runs, its shard's
+// HasAwakedTransaction() also stops the tx queue.
+TEST_F(TransactionTest, AwakenedTxPollDroppedWhileRunning) {
+  ASSERT_EQ(0u, Shard("x", shard_set->size()));
+
+  static CommandId cid_t{"tx_test_aw_t", 0, -1, 1, -1, acl::NONE};
+  static CommandId cid_h{"tx_test_aw_h", 0, -1, 1, -1, acl::NONE};
+
+  auto tx_t = MakeTx(&cid_t, {"x"});
+  auto tx_h = MakeTx(&cid_h, {"a"});  // only stands for the holder of running_tx_
+
+  fb2::Done t_done;
+  auto fb_t = pp_->at(1)->LaunchFiber([&] {
+    tx_t->Execute(Noop, false);
+    auto ready = [](EngineShard*, const DbContext&, std::string_view) {
+      return KeyReadyResult::kReady;
+    };
+    bool blocked = false, paused = false;
+    auto tp = Transaction::time_point::max();
+    ASSERT_EQ(OpStatus::OK,
+              tx_t->WaitOnWatch(tp, Transaction::kShardArgs, ready, &blocked, &paused));
+    tx_t->Execute(Noop, true);
+    t_done.Notify();
+  });
+
+  auto blocking_controller = [] {
+    return namespaces->GetDefaultNamespace().GetBlockingController(0);
+  };
+  ASSERT_TRUE(AwaitOnShard(0, [&] {
+    auto* bc = blocking_controller();
+    return bc && bc->HasBlockedTransactions();
+  }));
+
+  // Wake T, then hold running_tx_ from this fiber before T's action hop poll runs.
+  OnShard(0, [&] {
+    auto* bc = blocking_controller();
+    bc->Awaken(0, "x");
+    bc->NotifyPending();
+    EngineShard::tlocal()->set_running_tx(tx_h.get());
+  });
+  ASSERT_TRUE(PollDropped(tx_t.get(), 0, 1));
+
+  // Release running_tx_ and drain, as a holder off the shard queue does when done.
+  OnShard(0, [] {
+    EngineShard* shard = EngineShard::tlocal();
+    shard->set_running_tx(nullptr);
+    shard->PollExecutionIfDeferred();
+  });
+
+  bool t_ran = t_done.WaitFor(5s);
+  if (!t_ran)  // unstick T so the test fails instead of hanging
+    shard_set->Await(0, [&] { EngineShard::tlocal()->PollExecution("test_unstick", tx_t.get()); });
+  fb_t.Join();
+  EXPECT_TRUE(t_ran) << "T awakened on shard 0 was stranded";
 }
 
 namespace {

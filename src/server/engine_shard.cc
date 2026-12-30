@@ -4,6 +4,7 @@
 
 #include "server/engine_shard.h"
 
+#include <absl/cleanup/cleanup.h>
 #include <absl/strings/str_cat.h>
 #include <absl/strings/str_format.h>
 
@@ -437,6 +438,10 @@ void EngineShard::Shutdown() {
 
   queue_.Shutdown();
   queue2_.Shutdown();
+
+  // Release while the shard's thread-local state is still alive.
+  while (deferred_tail_)
+    TakeDeferredPoll(deferred_tail_);
   DCHECK(!fiber_heartbeat_periodic_.IsJoinable());
   DCHECK(!fiber_shard_handler_periodic_.IsJoinable());
 }
@@ -560,14 +565,32 @@ void EngineShard::DestroyThreadLocal() {
   VLOG(1) << "Shard reset " << shard_id;
 }
 
+void EngineShard::DeferPoll(Transaction* trans) {
+  if (!trans->LinkDeferredPoll(shard_id_, deferred_tail_))
+    return;  // Already deferred on this shard.
+
+  intrusive_ptr_add_ref(trans);
+  deferred_tail_ = trans;
+}
+
+boost::intrusive_ptr<Transaction> EngineShard::TakeDeferredPoll(Transaction* trans) {
+  Transaction* prev = trans->UnlinkDeferredPoll(shard_id_);
+  DCHECK(prev || deferred_tail_ == trans);
+  if (deferred_tail_ == trans)
+    deferred_tail_ = prev;
+  return boost::intrusive_ptr<Transaction>(trans, false);  // adopt DeferPoll's reference
+}
+
 void EngineShard::PollExecution(const char* context, Transaction* trans) {
-  // Only one transaction can run at a time, so we have to abort the Poll while running_tx is
-  // suspended. Running tx issues a follow up Poll is needs_repoll_ was set
   if (running_tx_) {
-    // Check that trans doesn't need processing or is guaranteed to be found via txq/continuation
-    DCHECK(trans == nullptr || !trans->DEBUG_IsArmedInShard(shard_id())  // tx was already disarmed
-           || trans->DEBUG_GetTxqPosInShard(shard_id()) != TxQueue::kEnd ||
-           continuation_trans_ == trans);
+    uint16_t mask = trans ? trans->ArmedMaskInShard(shard_id()) : 0;
+    DCHECK(!mask || trans->DEBUG_GetTxqPosInShard(shard_id()) != TxQueue::kEnd ||
+           continuation_trans_ == trans || (mask & Transaction::WAS_SUSPENDED));
+
+    // A generic repoll misses blocked hops outside txq and out-of-order hops behind a
+    // continuation or an unarmed head. Keep the same polls we would disarm directly below.
+    if (mask & Transaction::kDirectPollMask)
+      DeferPoll(trans);
     needs_repoll_ = true;
     return;
   }
@@ -577,13 +600,26 @@ void EngineShard::PollExecution(const char* context, Transaction* trans) {
 
   // Executing `trans` out of order above would not follow up with queue processing, so
   // we need to issue another poll if we interruped another poll request.
-  // Because it runs with trans=nullptr, it progresses only on the loop and does not need follow ups
   PollExecutionIfDeferred();
 }
 
 void EngineShard::PollExecutionIfDeferred() {
-  if (std::exchange(needs_repoll_, false))
-    PollExecutionInternal("repoll", nullptr);
+  // Replayed polls can be interrupted again. A running callback or poll replays them when done.
+  // Any deferred poll can be replayed: a transaction awakened on this shard never meets an
+  // active continuation, since NotifyPending wakes none while one is active and the tx queue
+  // starts none while one is awakened.
+  while (running_tx_ == nullptr && poll_depth_ == 0) {
+    if (deferred_tail_) {
+      // RunInShard unlinks the hop even if a queue scan claims it before replay.
+      Transaction* head = deferred_tail_->NextDeferredPoll(shard_id_);
+      DCHECK(head->ArmedMaskInShard(shard_id_) & Transaction::kDirectPollMask);
+      PollExecutionInternal("repoll", head);
+    } else if (std::exchange(needs_repoll_, false)) {
+      PollExecutionInternal("repoll", nullptr);
+    } else {
+      break;
+    }
+  }
 }
 
 void EngineShard::PollExecutionInternal(const char* context, Transaction* trans) {
@@ -593,6 +629,8 @@ void EngineShard::PollExecutionInternal(const char* context, Transaction* trans)
   DCHECK(running_tx_ == nullptr) << running_tx_->DebugId();
   ShardId sid = shard_id();
   stats_.poll_execution_total++;
+  ++poll_depth_;
+  absl::Cleanup poll_done = [this] { --poll_depth_; };
 
   // If any of the following flags are present, we are guaranteed to run in this function:
   // 1. AWAKED_Q -> Blocking transactions are executed immediately after waking up, they don't
@@ -600,9 +638,8 @@ void EngineShard::PollExecutionInternal(const char* context, Transaction* trans)
   // 2. WAS_SUSPENDED -> Suspended transactions are run to clean up and finalize blocking keys
   // 3. OUT_OF_ORDER -> Transactions without conflicting keys can run earlier than their position in
   // txq is reached
-  uint16_t flags = Transaction::AWAKED_Q | Transaction::WAS_SUSPENDED | Transaction::OUT_OF_ORDER;
-  auto [trans_mask, disarmed] =
-      trans ? trans->DisarmInShardWhen(sid, flags) : make_pair(uint16_t(0), false);
+  auto [trans_mask, disarmed] = trans ? trans->DisarmInShardWhen(sid, Transaction::kDirectPollMask)
+                                      : make_pair(uint16_t(0), false);
 
   if (trans && trans_mask == 0)  // If not armed, it means that this poll task expired
     return;
@@ -627,7 +664,6 @@ void EngineShard::PollExecutionInternal(const char* context, Transaction* trans)
   }
 
   bool update_stats = false;
-  ++poll_concurrent_factor_;
 
   auto run = [this, &update_stats](Transaction* tx, bool allow_removal) -> bool /* concluding */ {
     update_stats = true;
@@ -712,7 +748,6 @@ void EngineShard::PollExecutionInternal(const char* context, Transaction* trans)
       LOG_IF(DFATAL, trans->DEBUG_GetTxqPosInShard(sid) == TxQueue::kEnd);
     }
   }
-  --poll_concurrent_factor_;
   if (update_stats) {
     CacheStats();
   }
