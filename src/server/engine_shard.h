@@ -5,6 +5,7 @@
 #pragma once
 
 #include <array>
+#include <boost/smart_ptr/intrusive_ptr.hpp>
 
 #include "core/intent_lock.h"
 #include "core/mi_memory_resource.h"
@@ -98,6 +99,9 @@ class EngineShard {
 
   // Call after running inlined to keep progress on the transaction queue if it was interrupted
   void PollExecutionIfDeferred();
+
+  // Unlink a pending poll on this shard and transfer its owning reference to the caller.
+  boost::intrusive_ptr<Transaction> TakeDeferredPoll(Transaction* trans);
 
   // Returns transaction queue.
   TxQueue* txq() {
@@ -308,6 +312,7 @@ class EngineShard {
   EngineShard(util::ProactorBase* pb, mi_heap_t* heap);
 
   void PollExecutionInternal(const char* context, Transaction* trans);
+  void DeferPoll(Transaction* trans);
 
   // blocks the calling fiber.
   void Shutdown();  // called before destructing EngineShard.
@@ -358,8 +363,11 @@ class EngineShard {
   Transaction* running_tx_ = nullptr;
   bool needs_repoll_ = false;  // set when running_tx_ interrupted a PollExecution call
 
+  // Circular FIFO with one owning reference per deferred hop, even across repeated polls.
+  Transaction* deferred_tail_ = nullptr;
+
   std::string continuation_debug_id_;
-  unsigned poll_concurrent_factor_ = 0;
+  unsigned poll_depth_ = 0;  // PollExecutionInternal calls in progress
 
   IntentLock shard_lock_;
 
